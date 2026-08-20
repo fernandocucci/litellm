@@ -293,6 +293,14 @@ class BatchGuardrailRecord(BaseModel):
     `dropped` means the guardrail blocked it and it was left out of the submitted file.
     """
 
+    guardrail: str | None = None
+    """Which guardrail dropped the record, when it named itself.
+
+    Set for dropped records only. A guardrail refusing content and a guardrail that is
+    unreachable under a fail-closed setting raise the same way, so this names the guardrail
+    to check rather than claiming a reason it cannot distinguish.
+    """
+
 
 class BatchGuardrailReport(BaseModel):
     """What guardrails did to a batch input file, per record."""

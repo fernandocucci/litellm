@@ -442,11 +442,14 @@ async def test_guardrail_that_returns_a_replacement_dict_is_detected():
     assert [(c.line_number, c.custom_id) for c in failure.changes] == [(1, "a")]
 
 
-def _blocking(needle, status_code=400):
+def _blocking(needle, status_code=400, guardrail_name="block-guard"):
     def _hook(data):
         for message in data.get("messages") or []:
             if isinstance(message.get("content"), str) and needle in message["content"]:
-                raise HTTPException(status_code=status_code, detail={"error": "Violated guardrail policy"})
+                raise HTTPException(
+                    status_code=status_code,
+                    detail={"error": "Violated guardrail policy", "guardrail_name": guardrail_name},
+                )
 
     return _hook
 
@@ -472,7 +475,7 @@ async def test_every_status_litellm_calls_a_block_drops_the_record(status_code):
 
     result = await _scan_full(source, FakeProxyLogging(_blocking("tripwire", status_code)))
 
-    assert result.changes == (RecordDropped(line_number=2, custom_id="b"),)
+    assert result.changes == (RecordDropped(line_number=2, custom_id="b", guardrail="block-guard"),)
 
 
 @pytest.mark.asyncio
@@ -481,7 +484,7 @@ async def test_redact_mode_drops_a_blocked_record_and_submits_the_rest():
 
     result = await _scan_full(source, FakeProxyLogging(_blocking("tripwire")))
 
-    assert result.changes == (RecordDropped(line_number=2, custom_id="b"),)
+    assert result.changes == (RecordDropped(line_number=2, custom_id="b", guardrail="block-guard"),)
     assert result.submitted_records == 2
 
 
@@ -549,9 +552,9 @@ async def test_report_names_every_changed_record_in_file_order():
     report = result.report()
 
     assert report.submitted_records == 2
-    assert [(r.line, r.custom_id, r.action) for r in report.modified_records] == [
-        (2, "b", "dropped"),
-        (3, "c", "redacted"),
+    assert [(r.line, r.custom_id, r.action, r.guardrail) for r in report.modified_records] == [
+        (2, "b", "dropped", "block-guard"),
+        (3, "c", "redacted", None),
     ]
 
 
@@ -584,7 +587,7 @@ async def test_litellm_native_block_exceptions_drop_the_record(exc):
 
     result = await _scan_full(source, FakeProxyLogging(_hook))
 
-    assert result.changes == (RecordDropped(line_number=2, custom_id="b"),)
+    assert result.changes == (RecordDropped(line_number=2, custom_id="b", guardrail=exc.guardrail_name),)
     assert result.submitted_records == 1
 
 
@@ -598,7 +601,7 @@ async def test_raising_a_native_block_exception_drops_whatever_status_it_carries
 
     result = await _scan_full(_jsonl(_record("b", content="tripwire")), FakeProxyLogging(_hook))
 
-    assert result.changes == (RecordDropped(line_number=1, custom_id="b"),)
+    assert result.changes == (RecordDropped(line_number=1, custom_id="b", guardrail="g"),)
 
 
 @pytest.mark.asyncio
@@ -681,3 +684,33 @@ async def test_the_earliest_unscannable_record_is_the_one_reported():
     failure = await _scan_full(source, FakeProxyLogging())
 
     assert failure == UnscannableRecord(line_number=2, custom_id="bad-1", url="/v1/rerank")
+
+
+@pytest.mark.asyncio
+async def test_a_dropped_record_names_the_guardrail_from_an_enriched_http_detail():
+    """litellm stamps guardrail_name into a block's detail dict; the report should carry it through."""
+    blocked = HTTPException(
+        status_code=400,
+        detail={"error": "Violated guardrail policy", "guardrail_name": "zscaler"},
+    )
+
+    def _hook(data):
+        if "tripwire" in data["messages"][0]["content"]:
+            raise blocked
+
+    result = await _scan_full(_jsonl(_record("b", content="tripwire")), FakeProxyLogging(_hook))
+
+    assert result.changes == (RecordDropped(line_number=1, custom_id="b", guardrail="zscaler"),)
+
+
+@pytest.mark.asyncio
+async def test_a_dropped_record_without_a_named_guardrail_reports_none():
+    """An unnamed block still drops; the report just cannot say which guardrail did it."""
+
+    def _hook(data):
+        if "tripwire" in data["messages"][0]["content"]:
+            raise HTTPException(status_code=400, detail="blocked")
+
+    result = await _scan_full(_jsonl(_record("b", content="tripwire")), FakeProxyLogging(_hook))
+
+    assert result.changes == (RecordDropped(line_number=1, custom_id="b", guardrail=None),)

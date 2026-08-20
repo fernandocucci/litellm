@@ -102,6 +102,7 @@ class RecordRedacted:
 class RecordDropped:
     line_number: int
     custom_id: str | None
+    guardrail: str | None = None
 
 
 _RecordChange = RecordRedacted | RecordDropped
@@ -134,6 +135,7 @@ class BatchScanResult:
                     line=change.line_number,
                     custom_id=change.custom_id,
                     action="redacted" if isinstance(change, RecordRedacted) else "dropped",
+                    guardrail=change.guardrail if isinstance(change, RecordDropped) else None,
                 )
                 for change in self.changes
             ),
@@ -173,6 +175,16 @@ def raise_nothing_to_submit() -> NoReturn:
     raise _rejected(
         "Every record in the batch input file was blocked by a guardrail, so there is nothing left to submit"
     )
+
+
+def _naming_guardrail(exc: BaseException) -> str | None:
+    """The guardrail that raised, from whichever place it recorded its own name."""
+    named: Final = getattr(exc, "guardrail_name", None)
+    if isinstance(named, str):
+        return named
+    detail: Final = getattr(exc, "detail", None)
+    enriched: Final = detail.get("guardrail_name") if isinstance(detail, dict) else None
+    return enriched if isinstance(enriched, str) else None
 
 
 def _describe(custom_id: str | None) -> str:
@@ -278,7 +290,7 @@ async def _scan_record(
         )
     except Exception as exc:
         if is_guardrail_intervention(exc):
-            return RecordDropped(line_number=record.line_number, custom_id=custom_id)
+            return RecordDropped(line_number=record.line_number, custom_id=custom_id, guardrail=_naming_guardrail(exc))
         raise
 
     # A guardrail may return a replacement dict rather than mutating the one it was given; that

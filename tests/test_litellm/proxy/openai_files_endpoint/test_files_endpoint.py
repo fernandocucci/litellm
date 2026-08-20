@@ -3674,7 +3674,9 @@ def test_batch_upload_redacts_per_record(monkeypatch, llm_router: Router):
         assert rows[1]["body"]["messages"][0]["content"] == "please *** this"
         report = resp.json()["litellm_batch_guardrail"]
         assert report["submitted_records"] == 3
-        assert report["modified_records"] == [{"line": 2, "custom_id": "dirty", "action": "redacted"}]
+        assert report["modified_records"] == [
+            {"line": 2, "custom_id": "dirty", "action": "redacted", "guardrail": None}
+        ]
     finally:
         app.dependency_overrides.pop(ps.user_api_key_auth, None)
         ProxyLogging._callback_capabilities_cache.clear()
