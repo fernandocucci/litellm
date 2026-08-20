@@ -394,7 +394,7 @@ def rewrite_batch_input_file(file_source: BinaryIO, result: BatchScanResult) -> 
     wrote_any = False  # rebind-ok: tracks whether a separator is needed
     try:
         for item in _iter_records(file_source):
-            if isinstance(item, UnparseableRecord) or item.line_number in dropped:
+            if item.line_number in dropped:
                 continue
             replacement = redacted.get(item.line_number)
             line = item.raw.rstrip("\n") if replacement is None else replacement
