@@ -19,7 +19,7 @@ from typing import TYPE_CHECKING, BinaryIO, Final, NoReturn
 from fastapi import HTTPException
 from typing_extensions import assert_never
 
-from litellm.integrations.custom_guardrail import CustomGuardrail
+from litellm.integrations.custom_guardrail import is_guardrail_intervention
 from litellm.litellm_core_utils.api_route_to_call_types import get_call_types_for_route
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.types.llms.openai import BatchGuardrailRecord, BatchGuardrailReport
@@ -277,7 +277,7 @@ async def _scan_record(
             guardrails_only=True,
         )
     except Exception as exc:
-        if CustomGuardrail._is_guardrail_intervention(exc):
+        if is_guardrail_intervention(exc):
             return RecordDropped(line_number=record.line_number, custom_id=custom_id)
         raise
 
