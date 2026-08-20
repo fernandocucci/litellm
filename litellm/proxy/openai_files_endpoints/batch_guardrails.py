@@ -10,11 +10,12 @@ from __future__ import annotations
 import asyncio
 import copy
 import json
+import re
 import tempfile
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import TYPE_CHECKING, BinaryIO, Final, NoReturn
+from typing import TYPE_CHECKING, BinaryIO, Final, NoReturn, TypeAlias
 
 from fastapi import HTTPException
 from typing_extensions import assert_never
@@ -35,6 +36,12 @@ _SCAN_WINDOW: Final = 32
 # Past this the rewrite rolls to disk, keeping the router's per-deployment deepcopy of the handle
 # as cheap as it is for the spooled upload this replaces.
 _REWRITE_SPOOL_BYTES: Final = 1024 * 1024
+
+# custom_id is caller-supplied and reaches a log line, so it is stripped of control characters
+# and capped rather than rendered as given.
+_CONTROL_CHARACTERS: Final = re.compile(r"[\x00-\x1f\x7f]")
+_CUSTOM_ID_LOG_LIMIT: Final = 128
+_SUMMARY_LIMIT: Final = 50
 
 _SCAN_METADATA_KEY: Final = "litellm_metadata"
 
@@ -87,15 +94,25 @@ class UnscannableRecord:
     url: str | None
 
 
-BatchScanFailure = UnparseableRecord | UnscannableRecord
+BatchScanFailure: TypeAlias = UnparseableRecord | UnscannableRecord
+
+
+@dataclass(frozen=True, slots=True)
+class _Redaction:
+    """A rewritten record on its way to the scan spool, held only for the window it was scanned in."""
+
+    line_number: int
+    custom_id: str | None
+    text: str
 
 
 @dataclass(frozen=True, slots=True)
 class RecordRedacted:
     line_number: int
     custom_id: str | None
-    record: str
-    """The whole record, re-serialized with the guardrail's rewrite applied."""
+    offset: int
+    length: int
+    """Where the re-serialized record sits in the scan spool, so a large file's rewrites stay off the heap."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -105,7 +122,8 @@ class RecordDropped:
     guardrail: str | None = None
 
 
-_RecordChange = RecordRedacted | RecordDropped
+_RecordChange: TypeAlias = RecordRedacted | RecordDropped
+_ScanOutcome: TypeAlias = BatchScanFailure | _Redaction | RecordDropped
 
 
 @dataclass(frozen=True, slots=True)
@@ -114,18 +132,22 @@ class BatchScanResult:
 
     changes: tuple[_RecordChange, ...]
     scanned_records: int
+    redactions: BinaryIO
+    """Spool holding every rewritten record, keyed by the offsets on each ``RecordRedacted``."""
 
     @property
     def submitted_records(self) -> int:
         return self.scanned_records - sum(1 for change in self.changes if isinstance(change, RecordDropped))
 
     def summary(self) -> str:
-        """Compact per-record outcome for the server-side log line."""
-        return ", ".join(
+        """Compact per-record outcome for the server-side log line, capped so one upload cannot flood it."""
+        shown: Final = ", ".join(
             f"line {change.line_number}{_describe(change.custom_id)} "
             f"{'redacted' if isinstance(change, RecordRedacted) else 'dropped'}"
-            for change in self.changes
+            for change in self.changes[:_SUMMARY_LIMIT]
         )
+        remaining: Final = len(self.changes) - _SUMMARY_LIMIT
+        return shown if remaining <= 0 else f"{shown}, and {remaining} more"
 
     def report(self) -> BatchGuardrailReport:
         return BatchGuardrailReport(
@@ -146,7 +168,6 @@ class BatchScanResult:
 class _ParsedRecord:
     line_number: int
     payload: Mapping[str, object]
-    raw: str
 
 
 def _rejected(message: str) -> HTTPException:
@@ -188,15 +209,24 @@ def _naming_guardrail(exc: BaseException) -> str | None:
 
 
 def _describe(custom_id: str | None) -> str:
-    return f" (custom_id {custom_id})" if custom_id else ""
+    if not custom_id:
+        return ""
+    safe: Final = _CONTROL_CHARACTERS.sub(" ", custom_id)[:_CUSTOM_ID_LOG_LIMIT]
+    return f" (custom_id {safe})"
+
+
+def _iter_lines(source: BinaryIO) -> Iterator[tuple[int, str]]:
+    """Yield every non-blank line with its 1-based number, so both passes number records alike."""
+    for line_number, raw_line in enumerate(source, start=1):
+        text = raw_line.decode("utf-8")
+        if text.strip():
+            yield line_number, text
 
 
 def _iter_records(source: BinaryIO) -> Iterator[_ParsedRecord]:
     """Yield one record per line, relying on the upload validation that already ran."""
-    for line_number, raw_line in enumerate(source, start=1):
-        text: Final = raw_line.decode("utf-8") if isinstance(raw_line, (bytes, bytearray)) else raw_line
-        if text.strip():
-            yield _ParsedRecord(line_number=line_number, payload=json.loads(text), raw=text)
+    for line_number, text in _iter_lines(source):
+        yield _ParsedRecord(line_number=line_number, payload=json.loads(text))
 
 
 def _call_type_from_url(url: str) -> CallTypesLiteral | None:
@@ -262,7 +292,7 @@ async def _scan_record(
     scan_metadata: Mapping[str, object],
     user_api_key_dict: UserAPIKeyAuth,
     proxy_logging_obj: ProxyLogging,
-) -> BatchScanFailure | _RecordChange | None:
+) -> _ScanOutcome | None:
     body: Final = record.payload.get("body")
     if not isinstance(body, dict):
         return UnparseableRecord(line_number=record.line_number)
@@ -278,11 +308,14 @@ async def _scan_record(
         )
 
     scan_input: Final[dict] = copy.deepcopy(body)  # mutable-ok: pre_call_hook mutates the dict it is given
-    own_metadata: Final = scan_input.pop("metadata", None)
+    own_injected: Final = MappingProxyType({key: body[key] for key in _INJECTED_KEYS if key in body})
+    scan_input.pop("metadata", None)
     scan_input[_SCAN_METADATA_KEY] = dict(scan_metadata)  # mutable-ok: guardrails write bookkeeping here
 
     try:
-        returned = await proxy_logging_obj.pre_call_hook(
+        # The chain hands back the body it produced, which may be a replacement for the dict it was
+        # given rather than that same dict mutated, so this is what gets compared.
+        scanned: Final[dict] = await proxy_logging_obj.pre_call_hook(  # mutable-ok: the guardrails' own dict
             user_api_key_dict=user_api_key_dict,
             data=scan_input,
             call_type=call_type,
@@ -293,21 +326,16 @@ async def _scan_record(
             return RecordDropped(line_number=record.line_number, custom_id=custom_id, guardrail=_naming_guardrail(exc))
         raise
 
-    # A guardrail may return a replacement dict rather than mutating the one it was given; that
-    # replacement is what the request would have become, so it is what gets compared.
-    scanned: Final = returned if isinstance(returned, dict) else scan_input
-
     compared: Final = (frozenset(body) | frozenset(scanned)) - _INJECTED_KEYS
     if _fingerprint(scanned, compared) == _fingerprint(body, compared):
         return None
     for injected in _INJECTED_KEYS:
         scanned.pop(injected, None)
-    if own_metadata is not None:
-        scanned["metadata"] = own_metadata
-    return RecordRedacted(
+    scanned.update(own_injected)
+    return _Redaction(
         line_number=record.line_number,
         custom_id=custom_id,
-        record=json.dumps({**record.payload, "body": scanned}),  # mutable-ok: json.dumps needs a plain dict
+        text=json.dumps({**record.payload, "body": scanned}),  # mutable-ok: json.dumps needs a plain dict
     )
 
 
@@ -316,13 +344,27 @@ async def _scan_window(
     scan_metadata: Mapping[str, object],
     user_api_key_dict: UserAPIKeyAuth,
     proxy_logging_obj: ProxyLogging,
-) -> tuple[tuple[int, BatchScanFailure | _RecordChange | BaseException], ...]:
+) -> tuple[tuple[int, _ScanOutcome | BaseException], ...]:
     """``return_exceptions=True`` so one record raising never leaves its siblings unobserved."""
     outcomes: Final = await asyncio.gather(
         *(_scan_record(record, scan_metadata, user_api_key_dict, proxy_logging_obj) for record in window),
         return_exceptions=True,
     )
     return tuple((record.line_number, outcome) for record, outcome in zip(window, outcomes) if outcome is not None)
+
+
+def _spool(redactions: BinaryIO, redaction: _Redaction) -> RecordRedacted:
+    """Park the rewritten record on disk so only its location is carried for the rest of the scan."""
+    encoded: Final = redaction.text.encode("utf-8")
+    redactions.seek(0, 2)
+    offset: Final = redactions.tell()
+    redactions.write(encoded)
+    return RecordRedacted(
+        line_number=redaction.line_number,
+        custom_id=redaction.custom_id,
+        offset=offset,
+        length=len(encoded),
+    )
 
 
 def _worst(problems: tuple[tuple[int, BatchScanFailure | BaseException], ...]) -> BatchScanFailure | BaseException:
@@ -351,6 +393,9 @@ async def scan_batch_input_file(
     changes: Final[list[_RecordChange]] = []  # mutable-ok: accumulates across windows
     window: Final[list[_ParsedRecord]] = []  # mutable-ok: bounded read-ahead buffer
     scanned: Final[list[int]] = []  # mutable-ok: counts records the scan actually reached
+    redactions: Final = tempfile.SpooledTemporaryFile(  # noqa: SIM115  # the rewrite reads this back
+        max_size=_REWRITE_SPOOL_BYTES
+    )
 
     async def drain() -> None:
         if window:
@@ -358,7 +403,9 @@ async def scan_batch_input_file(
             for line_number, outcome in await _scan_window(
                 tuple(window), scan_metadata, user_api_key_dict, proxy_logging_obj
             ):
-                if isinstance(outcome, (RecordRedacted, RecordDropped)):
+                if isinstance(outcome, _Redaction):
+                    changes.append(_spool(redactions, outcome))
+                elif isinstance(outcome, RecordDropped):
                     changes.append(outcome)
                 else:
                     problems.append((line_number, outcome))
@@ -384,7 +431,13 @@ async def scan_batch_input_file(
     return BatchScanResult(
         changes=tuple(sorted(changes, key=lambda change: change.line_number)),
         scanned_records=sum(scanned),
+        redactions=redactions,
     )
+
+
+def _read_spooled(redactions: BinaryIO, change: RecordRedacted) -> str:
+    redactions.seek(change.offset)
+    return redactions.read(change.length).decode("utf-8")
 
 
 def rewrite_batch_input_file(file_source: BinaryIO, result: BatchScanResult) -> BinaryIO:
@@ -393,10 +446,12 @@ def rewrite_batch_input_file(file_source: BinaryIO, result: BatchScanResult) -> 
 
     Untouched records are copied through as written rather than re-serialized, so enabling the
     feature does not reformat records no guardrail objected to. Blank lines between records are
-    not carried over, since they are not records.
+    not carried over, since they are not records. Rewritten records are read back from the scan's
+    spool rather than from memory, so a file whose records are mostly rewritten does not put a
+    second copy of itself on the heap.
     """
     redacted: Final = MappingProxyType(
-        {change.line_number: change.record for change in result.changes if isinstance(change, RecordRedacted)}
+        {change.line_number: change for change in result.changes if isinstance(change, RecordRedacted)}
     )  # mutable-ok: MappingProxyType freezes the lookup table
     dropped: Final = frozenset(change.line_number for change in result.changes if isinstance(change, RecordDropped))
 
@@ -405,11 +460,11 @@ def rewrite_batch_input_file(file_source: BinaryIO, result: BatchScanResult) -> 
     )
     wrote_any = False  # rebind-ok: tracks whether a separator is needed
     try:
-        for item in _iter_records(file_source):
-            if item.line_number in dropped:
+        for line_number, text in _iter_lines(file_source):
+            if line_number in dropped:
                 continue
-            replacement = redacted.get(item.line_number)
-            line = item.raw.rstrip("\n") if replacement is None else replacement
+            change = redacted.get(line_number)
+            line = text.rstrip("\n") if change is None else _read_spooled(result.redactions, change)
             output.write((("\n" if wrote_any else "") + line).encode("utf-8"))
             wrote_any = True
     finally:

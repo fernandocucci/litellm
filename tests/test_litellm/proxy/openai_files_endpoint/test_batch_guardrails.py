@@ -373,7 +373,7 @@ async def test_scan_does_not_mutate_the_parsed_record():
     from litellm.proxy.openai_files_endpoints.batch_guardrails import _ParsedRecord, _scan_record
 
     payload = _record("a", content="my secret is here")
-    record = _ParsedRecord(line_number=1, payload=payload, raw=json.dumps(payload))
+    record = _ParsedRecord(line_number=1, payload=payload)
 
     failure = await _scan_record(
         record,
@@ -461,7 +461,7 @@ async def test_redact_mode_keeps_a_masked_record_instead_of_rejecting():
     result = await _scan_full(source, FakeProxyLogging(_redact_containing("secret")))
 
     assert [(c.line_number, c.custom_id) for c in result.changes] == [(2, "b")]
-    rewritten = json.loads(result.changes[0].record)
+    rewritten = json.loads(rewrite_batch_input_file(source, result).read().decode().splitlines()[1])
     assert rewritten["body"]["messages"][0]["content"] == "my *** is here"
     assert "litellm_metadata" not in rewritten["body"], "proxy metadata must not reach the uploaded file"
     assert result.submitted_records == 3
@@ -616,18 +616,92 @@ async def test_a_400_that_is_not_a_guardrail_decision_still_aborts():
         await _scan_full(_jsonl(_record("a")), FakeProxyLogging(_hook))
 
 
+async def _rewritten_body(record, hook):
+    """Scan one record and hand back the body as it lands in the uploaded file."""
+    source = _jsonl(record)
+    result = await _scan_full(source, FakeProxyLogging(hook))
+    rewritten = rewrite_batch_input_file(source, result)
+    return json.loads(rewritten.read().decode())["body"]
+
+
 @pytest.mark.asyncio
 async def test_a_redacted_record_keeps_its_own_body_metadata():
     """`metadata` is a real chat-completions parameter; redaction must not silently drop it."""
     record = _record("m", content="my secret is here")
     record["body"]["metadata"] = {"team": "finance"}
 
-    result = await _scan_full(_jsonl(record), FakeProxyLogging(_redact_containing("secret")))
+    body = await _rewritten_body(record, _redact_containing("secret"))
 
-    rewritten = json.loads(result.changes[0].record)
-    assert rewritten["body"]["metadata"] == {"team": "finance"}
-    assert rewritten["body"]["messages"][0]["content"] == "my *** is here"
-    assert "litellm_metadata" not in rewritten["body"]
+    assert body["metadata"] == {"team": "finance"}
+    assert body["messages"][0]["content"] == "my *** is here"
+    assert "litellm_metadata" not in body
+
+
+@pytest.mark.asyncio
+async def test_a_redacted_record_keeps_its_own_litellm_metadata():
+    """Tags ride in litellm_metadata; a guardrail firing must not change how the record is attributed."""
+    record = _record("m", content="my secret is here")
+    record["body"]["litellm_metadata"] = {"tags": ["cost-center-42"]}
+
+    body = await _rewritten_body(record, _redact_containing("secret"))
+
+    assert body["litellm_metadata"] == {"tags": ["cost-center-42"]}
+
+
+@pytest.mark.asyncio
+async def test_a_redacted_record_keeps_an_explicitly_null_metadata():
+    """An absent key and a null one are different records, so redaction must not collapse them."""
+    record = _record("m", content="my secret is here")
+    record["body"]["metadata"] = None
+
+    body = await _rewritten_body(record, _redact_containing("secret"))
+
+    assert "metadata" in body and body["metadata"] is None
+
+
+@pytest.mark.asyncio
+async def test_the_log_summary_cannot_be_used_to_forge_log_lines():
+    """custom_id is caller-supplied and lands in a log line, so control characters must not survive."""
+    forged = "a\nWARNING: proxy shutting down"
+    result = await _scan_full(_jsonl(_record(forged, content="tripwire")), FakeProxyLogging(_blocking("tripwire")))
+
+    summary = result.summary()
+
+    assert "\n" not in summary
+    assert "a WARNING: proxy shutting down" in summary
+
+
+@pytest.mark.asyncio
+async def test_the_log_summary_is_capped_so_one_upload_cannot_flood_it():
+    records = [_record(f"row-{index}", content="tripwire") for index in range(60)]
+    result = await _scan_full(_jsonl(*records), FakeProxyLogging(_blocking("tripwire")))
+
+    summary = result.summary()
+
+    assert summary.endswith("and 10 more")
+    assert "row-49" in summary and "row-50" not in summary
+
+
+@pytest.mark.asyncio
+async def test_the_scan_keeps_rewritten_records_off_the_heap():
+    """A file whose records are mostly rewritten must not build a second copy of itself in memory."""
+    import dataclasses
+
+    bulky = "my secret is here" + ("x" * 50_000)
+    result = await _scan_full(
+        _jsonl(*(_record(str(index), content=bulky) for index in range(4))),
+        FakeProxyLogging(_redact_containing("secret")),
+    )
+
+    retained = sum(
+        len(value)
+        for change in result.changes
+        for value in (getattr(change, field.name) for field in dataclasses.fields(change))
+        if isinstance(value, str)
+    )
+    assert len(result.changes) == 4
+    assert retained < 100, f"{retained} bytes of record text retained per scan"
+    assert result.redactions.tell() > 200_000
 
 
 @pytest.mark.asyncio
